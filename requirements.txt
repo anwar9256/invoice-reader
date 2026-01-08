@@ -1,0 +1,25 @@
+# aiofiles
+# python-pptx
+# fastapi
+# uvicorn
+# python-docx
+# openpyxl
+# pdf2image
+# pillow
+# openai
+# deep_translator
+# python-dotenv
+# requests
+
+
+fastapi
+uvicorn[standard]
+python-multipart
+openai
+Pillow
+pdf2image
+python-dotenv
+deep-translator
+mysql-connector-python
+PyMySQL
+python-dateutil
