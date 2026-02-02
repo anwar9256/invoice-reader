@@ -32,14 +32,28 @@ logger = logging.getLogger(__name__)
 app = FastAPI(
     title="Invoice Extractor",
     description="Strict invoice-only processing • Clear user-friendly error messages • Robust & Production Ready",
-
 )
 
-client = openai.OpenAI()
+@app.get("/")
+def home():
+    return JSONResponse({
+        "status": "online",
+        "message": "Kognitycs Invoice Extractor is running.",
+        "docs_url": "/docs"
+    })
 
-POPPLER_PATH = r"poppler-25.07.0\Library\bin"
-if not os.path.exists(POPPLER_PATH):
-    logger.warning("Poppler not found locally → using system PATH")
+# Lazy load OpenAI client to prevent startup crashes if dependencies mismatch
+_openai_client = None
+
+def get_openai_client():
+    global _openai_client
+    if _openai_client is None:
+        _openai_client = openai.OpenAI()
+    return _openai_client
+
+POPPLER_PATH = os.getenv("POPPLER_PATH") # Allow env override, otherwise None (uses system PATH)
+if POPPLER_PATH and not os.path.exists(POPPLER_PATH):
+    logger.warning(f"Poppler path {POPPLER_PATH} not found → using system PATH")
     POPPLER_PATH = None
 
 ALLOWED_EXTENSIONS = {'.pdf', '.png', '.jpg', '.jpeg', '.webp'}
@@ -47,7 +61,13 @@ MAX_FILE_SIZE = 10 * 1024 * 1024  # 10MB
 CHUNK_SIZE = 1024 * 1024
 LOW_CONFIDENCE_THRESHOLD = 0.75
 
-INVOICE_FOLDER_PATH = r"D:\kogyntices\Invoice_PDF_Extractor\INVOICE-FILES"
+# Use env var for folder path, default to relative 'INVOICE-FILES' for production
+INVOICE_FOLDER_PATH = os.getenv("INVOICE_FOLDER_PATH", os.path.join(os.getcwd(), "INVOICE-FILES"))
+if not os.path.exists(INVOICE_FOLDER_PATH):
+    try:
+        os.makedirs(INVOICE_FOLDER_PATH, exist_ok=True)
+    except Exception as e:
+        logger.warning(f"Could not create invoice folder: {e}")
 
 # ========================
 # MySQL Setup
@@ -58,8 +78,14 @@ MYSQL_CONFIG = {
     'password': os.getenv('MYSQL_PASSWORD', ''),
     'database': os.getenv('MYSQL_DATABASE', 'kognitycs_invoices'),
     'port': int(os.getenv('MYSQL_PORT', 3306)),
-    'autocommit': True
+    'autocommit': True,
+    'connect_timeout': 10, # prevent long hangs on startup
+    # SSL/TLS options might be needed for managed databases (e.g. Aiven, Azure, AWS)
+    # 'ssl_ca': os.getenv('MYSQL_SSL_CA'),
+    # 'ssl_disabled': False
 }
+# Only clean up config if values are None
+MYSQL_CONFIG = {k: v for k, v in MYSQL_CONFIG.items() if v is not None}
 
 def get_db_connection():
     try:
@@ -75,8 +101,8 @@ def create_database_and_table():
         temp_config.pop('database', None)
         conn = mysql.connector.connect(**temp_config)
         cursor = conn.cursor()
-        cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{MYSQL_CONFIG['database']}`")
-        cursor.execute(f"USE `{MYSQL_CONFIG['database']}`")
+        cursor.execute(f"CREATE DATABASE IF NOT EXISTS `{MYSQL_CONFIG.get('database', 'kognitycs_invoices')}`")
+        cursor.execute(f"USE `{MYSQL_CONFIG.get('database', 'kognitycs_invoices')}`")
         cursor.execute("""
         CREATE TABLE IF NOT EXISTS invoices (
             id INT AUTO_INCREMENT PRIMARY KEY,
@@ -84,14 +110,16 @@ def create_database_and_table():
             page_no INT NOT NULL,
             vendor_name VARCHAR(255),
             vendor_address TEXT,
-            vendor_gst_taxid VARCHAR(150),
+            vendor_gst_taxid VARCHAR(150),          -- renamed → main GST (usually supplier)
+            supplier_gst_number VARCHAR(150),       -- NEW - explicit Supplier GST
+            supplier_pan_number VARCHAR(50),        -- NEW - Supplier PAN
             vendor_email VARCHAR(255),
             vendor_phone VARCHAR(100),
             invoice_number VARCHAR(150),
             invoice_date VARCHAR(50),
             due_date VARCHAR(50),
             purchase_order_number VARCHAR(150),
-            currency VARCHAR(50),
+            currency VARCHAR(50),                   -- header currency
             subtotal DECIMAL(15,2),
             discount DECIMAL(15,2),
             tax_type VARCHAR(100),
@@ -111,6 +139,8 @@ def create_database_and_table():
             unit_price DECIMAL(15,2),
             item_tax_amount DECIMAL(15,2),
             line_total DECIMAL(15,2),
+            line_currency VARCHAR(50),              -- NEW - per line item currency
+            gst_breakup_json TEXT,                  -- NEW - GST Details Breakup as JSON string
             raw_json LONGTEXT,
             processed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             INDEX idx_filename_page (filename, page_no),
@@ -130,12 +160,24 @@ def upgrade_schema():
     if not conn: return
     try:
         cursor = conn.cursor()
+        # Add new columns if missing
+        for col, definition in [
+            ("supplier_gst_number", "VARCHAR(150) AFTER vendor_gst_taxid"),
+            ("supplier_pan_number", "VARCHAR(50) AFTER supplier_gst_number"),
+            ("line_currency", "VARCHAR(50) AFTER line_total"),
+            ("gst_breakup_json", "TEXT AFTER line_currency"),
+        ]:
+            cursor.execute(f"SHOW COLUMNS FROM invoices LIKE '{col.split()[0]}'")
+            if not cursor.fetchone():
+                cursor.execute(f"ALTER TABLE invoices ADD COLUMN {definition}")
+        
         cursor.execute("SHOW COLUMNS FROM invoices LIKE 'source_type'")
         if not cursor.fetchone():
             cursor.execute("ALTER TABLE invoices ADD COLUMN source_type VARCHAR(20) DEFAULT 'upload' AFTER detected_language")
         cursor.execute("SHOW COLUMNS FROM invoices LIKE 'extraction_triggered_at'")
         if not cursor.fetchone():
             cursor.execute("ALTER TABLE invoices ADD COLUMN extraction_triggered_at DATETIME NULL AFTER source_type")
+        
         conn.commit()
     except Error as e:
         logger.error(f"Schema upgrade failed: {e}")
@@ -143,8 +185,24 @@ def upgrade_schema():
         if 'cursor' in locals(): cursor.close()
         if conn.is_connected(): conn.close()
 
-create_database_and_table()
-upgrade_schema()
+# create_database_and_table()
+# upgrade_schema()
+
+@app.on_event("startup")
+def perform_db_initialization():
+    """
+    Run database initialization on startup.
+    This ensures that import errors or connection timeouts don't crash
+    the app before it can even start logging or listening on the port.
+    """
+    logger.info("Startup: Initializing database connection...")
+    try:
+        create_database_and_table()
+        upgrade_schema()
+        logger.info("Startup: Database initialization completed.")
+    except Exception as e:
+        # Log but do not crash the app, so the /health endpoint still works
+        logger.error(f"Startup: Database initialization failed: {e}")
 
 # ========================
 # Strict Invoice Validation & Extraction
@@ -160,31 +218,40 @@ def extract_with_gpt_vision(image: Image.Image):
         image.save(buffer, format="JPEG", quality=92, optimize=True)
         base64_image = base64.b64encode(buffer.getvalue()).decode('utf-8')
 
-        response = client.chat.completions.create(
+        # Validate client availability
+        try:
+            gpt_client = get_openai_client()
+        except Exception as e:
+            logger.error(f"OpenAI Client Initialization Failed: {e}")
+            return {"error": "Server configuration error: OpenAI client failed to initialize."}
+
+        response = gpt_client.chat.completions.create(
             model="gpt-4o-mini",
             messages=[
                 {"role": "system", "content": """
 You are an expert invoice validator and data extractor. Your job is to FIRST determine if the page is a genuine invoice.
 
 Strict rules:
-- If the page is NOT an invoice (e.g., receipt, quotation, purchase order, delivery note, resume, letter, photo, blank page, etc.), return exactly: {"error": "not_an_invoice"}
-- If the image is too blurry, dark, or unreadable, return exactly: {"error": "image_not_readable"}
-- If it's a handwritten invoice but text is illegible or unclear, return exactly: {"error": "handwritten_unclear"}
-- Only if it is clearly a proper invoice, extract the data in valid JSON format below.
+- If the page is NOT an invoice (receipt, quotation, PO, delivery note, resume, letter, photo, blank, etc.), return exactly: {"error": "not_an_invoice"}
+- If too blurry, dark, unreadable → {"error": "image_not_readable"}
+- If handwritten but illegible/unclear → {"error": "handwritten_unclear"}
+- ONLY if it is clearly a proper invoice, extract in valid JSON below.
 
-Return ONLY valid JSON. No explanations.
+Return ONLY valid JSON. No explanations, no markdown.
 
 {
   "VendorName": "string or null",
   "VendorAddress": "string or null",
-  "VendorGST_TaxID": "string or null",
+  "VendorGST_TaxID": "string or null",           // usually supplier GST
+  "SupplierGSTNumber": "string or null",         // explicit supplier GST number
+  "SupplierPANNumber": "string or null",         // PAN of supplier
   "VendorEmail": "string or null",
   "VendorPhone": "string or null",
   "InvoiceNumber": "string or null",
   "InvoiceDate": "string or null",
   "DueDate": "string or null",
   "PurchaseOrderNumber": "string or null",
-  "Currency": "string or null",
+  "Currency": "string or null",                  // document level currency
   "Subtotal": number or null,
   "Discount": number or null,
   "TaxType": "string or null",
@@ -194,14 +261,23 @@ Return ONLY valid JSON. No explanations.
   "PaymentTerms": "string or null",
   "BankDetails": "string or null",
   "Notes": "string or null",
-  "DetectedLanguage": "en|hi|ar|fr|etc",
-  "ConfidenceScores": { "VendorName": 0.0-1.0, "InvoiceNumber": 0.0-1.0, ... },
+  "DetectedLanguage": "en|hi|mr|ta|kn|etc",
+  "GSTDetailsBreakup": [                         // NEW - array of GST breakup rows
+    {
+      "Description": "string",
+      "TaxableAmount": number or null,
+      "GSTPercent": number or null,
+      "GSTAmount": number or null
+    }
+  ],
+  "ConfidenceScores": { "VendorName": 0.0-1.0, ... },
   "InvoiceItems": [
     {
-      "LineNumber": int,
-      "Description": "original text",
+      "LineNumber": int or null,
+      "Description": "string",
       "Quantity": number or null,
       "UnitPrice": number or null,
+      "Currency": "string or null",              // NEW - per line currency (if different)
       "TaxAmount": number or null,
       "LineTotal": number or null
     }
@@ -210,7 +286,7 @@ Return ONLY valid JSON. No explanations.
 """},
                 {"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{base64_image}"}},
-                    {"type": "text", "text": "Analyze this page carefully. Is it a valid invoice? If yes, extract all fields accurately. If not, return the exact error code."}
+                    {"type": "text", "text": "Analyze this page carefully. Is it a valid invoice? If yes, extract all fields accurately including line currencies, supplier GST/PAN, and GST breakup table if present. If not → return exact error code."}
                 ]}
             ],
             max_tokens=4096,
@@ -224,10 +300,9 @@ Return ONLY valid JSON. No explanations.
         try:
             parsed = json.loads(result)
         except json.JSONDecodeError:
-            logger.error(f"GPT returned invalid JSON: {result}")
+            logger.error(f"GPT returned invalid JSON: {result[:300]}...")
             return {"error": "Unable to process the uploaded file."}
 
-        # Map internal error codes to user-friendly messages
         if isinstance(parsed, dict) and "error" in parsed:
             code = parsed["error"]
             mapping = {
@@ -244,11 +319,13 @@ Return ONLY valid JSON. No explanations.
         return {"error": "Unable to process the uploaded file."}
 
 # ========================
-# Image & PDF Processing
+# Image & PDF Processing (unchanged except calling updated GPT function)
 # ========================
 def pdf_to_images(content: bytes):
     if not convert_from_bytes:
         raise Exception("pdf2image library is required for PDF processing.")
+    # In production/Linux, poppler is usually on the system PATH, so poppler_path=None is fine.
+    # If POPPLER_PATH env var is set, use it.
     return convert_from_bytes(content, dpi=300, poppler_path=POPPLER_PATH)
 
 def process_image(content: bytes) -> Image.Image:
@@ -276,10 +353,7 @@ async def process_file(content: bytes, filename: str) -> dict:
             for page_num, img in enumerate(images, 1):
                 data = extract_with_gpt_vision(img)
                 if "error" in data:
-                    return {
-                        "error": data["error"],
-                        "processing_time_seconds": round(time.perf_counter() - start_time, 2)
-                    }
+                    return {"error": data["error"], "processing_time_seconds": round(time.perf_counter() - start_time, 2)}
                 data["page"] = page_num
                 invoices.append(data)
 
@@ -287,20 +361,13 @@ async def process_file(content: bytes, filename: str) -> dict:
             img = process_image(content)
             data = extract_with_gpt_vision(img)
             if "error" in data:
-                return {
-                    "error": data["error"],
-                    "processing_time_seconds": round(time.perf_counter() - start_time, 2)
-                }
+                return {"error": data["error"], "processing_time_seconds": round(time.perf_counter() - start_time, 2)}
             data["page"] = 1
             invoices.append(data)
 
         else:
-            return {
-                "error": "Unsupported file format.",
-                "processing_time_seconds": round(time.perf_counter() - start_time, 2)
-            }
+            return {"error": "Unsupported file format.", "processing_time_seconds": round(time.perf_counter() - start_time, 2)}
 
-        # Clean output (remove confidence scores)
         clean_invoices = [{k: v for k, v in inv.items() if k != "ConfidenceScores"} for inv in invoices]
 
         return {
@@ -323,7 +390,7 @@ async def process_file(content: bytes, filename: str) -> dict:
         }
 
 # ========================
-# MySQL Storage
+# MySQL Storage – Updated
 # ========================
 def store_in_mysql(result: dict, source_type: str = "upload"):
     conn = get_db_connection()
@@ -338,7 +405,9 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
 
         for invoice in invoices:
             items = invoice.get("InvoiceItems", []) or [{}]
-            full_json = {k: v for k, v in invoice.items() if k != "page"}  # preserve original
+            gst_breakup = json.dumps(invoice.get("GSTDetailsBreakup", []))  # NEW
+
+            full_json = {k: v for k, v in invoice.items() if k not in ("page", "GSTDetailsBreakup")}
 
             for item in items:
                 rows.append((
@@ -347,6 +416,8 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
                     invoice.get("VendorName"),
                     invoice.get("VendorAddress"),
                     invoice.get("VendorGST_TaxID"),
+                    invoice.get("SupplierGSTNumber"),       # NEW
+                    invoice.get("SupplierPANNumber"),       # NEW
                     invoice.get("VendorEmail"),
                     invoice.get("VendorPhone"),
                     invoice.get("InvoiceNumber"),
@@ -364,7 +435,7 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
                     invoice.get("BankDetails"),
                     invoice.get("Notes"),
                     invoice.get("DetectedLanguage", "unknown"),
-                    0,  # is_handwritten - now controlled by GPT confidence
+                    0,
                     source_type,
                     batch_time,
                     item.get("LineNumber"),
@@ -373,6 +444,8 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
                     item.get("UnitPrice"),
                     item.get("TaxAmount"),
                     item.get("LineTotal"),
+                    item.get("Currency"),                   # NEW - line currency
+                    gst_breakup,                            # NEW
                     json.dumps(full_json)
                 ))
 
@@ -380,17 +453,18 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
             cursor.executemany("""
                 INSERT INTO invoices (
                     filename, page_no, vendor_name, vendor_address, vendor_gst_taxid,
+                    supplier_gst_number, supplier_pan_number,
                     vendor_email, vendor_phone, invoice_number, invoice_date, due_date,
                     purchase_order_number, currency, subtotal, discount, tax_type,
                     tax_rate, tax_amount, grand_total, payment_terms, bank_details,
                     notes, detected_language, is_handwritten, source_type, extraction_triggered_at,
                     line_number, item_description, quantity, unit_price,
-                    item_tax_amount, line_total, raw_json
+                    item_tax_amount, line_total, line_currency, gst_breakup_json, raw_json
                 ) VALUES (
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                    %s,%s
+                    %s,%s,%s,%s,%s, %s,%s, %s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s, %s,%s,%s,%s,%s,
+                    %s,%s,%s,%s,%s, %s,%s,%s,%s,%s,
+                    %s,%s,%s,%s
                 )
             """, rows)
             conn.commit()
@@ -409,7 +483,7 @@ def store_in_mysql(result: dict, source_type: str = "upload"):
             conn.close()
 
 # ========================
-# Today's Files Processing
+# Folder & Upload Endpoints (unchanged)
 # ========================
 def get_today_files() -> list:
     today = date.today()
@@ -429,13 +503,17 @@ async def extract_folder():
     total_start = time.perf_counter()
     
     if not os.path.exists(INVOICE_FOLDER_PATH):
-        raise HTTPException(400, detail="Invoice folder not found on server.")
+        # Instead of erroring, try to create it or warn
+        try:
+            os.makedirs(INVOICE_FOLDER_PATH, exist_ok=True)
+        except:
+            raise HTTPException(400, detail="Invoice folder not found on server and could not be created.")
 
     today_files = get_today_files()
     today_str = date.today().strftime("%Y-%m-%d")
 
     if not today_files:
-        raise HTTPException(404, detail=f"No new files found for today ({today_str})")
+        raise HTTPException(404, detail=f"No new files found for today ({today_str}) in {INVOICE_FOLDER_PATH}")
 
     results = []
     success_count = failed_count = 0
@@ -478,9 +556,6 @@ async def extract_folder():
         "details": results
     })
 
-# ========================
-# Single File Upload Endpoint
-# ========================
 @app.post("/extract")
 async def extract(file: UploadFile = File(...)):
     start_time = time.perf_counter()
@@ -510,21 +585,20 @@ async def extract(file: UploadFile = File(...)):
 if __name__ == "__main__":
     import uvicorn
     today = date.today().strftime("%Y-%m-%d")
+    port = int(os.getenv("PORT", 2027))
+    host = os.getenv("HOST", "0.0.0.0") # Bind to all interfaces for production
+
     print("\n" + "="*80)
-    print("  KOGNITYCS INVOICE EXTRACTOR v6.6 - FULLY WORKING & PRODUCTION READY")
+    print("  KOGNITYCS INVOICE EXTRACTOR v6.7 - PRODUCTION READY")
     print("="*80)
     print(f"  Date                         : {today}")
     print(f"  Invoice Folder               : {INVOICE_FOLDER_PATH}")
     print("  Features:")
-    print("   • Strict invoice-only validation")
-    print("   • Clear error messages for users")
-    print("   • Handles blurry/handwritten/corrupt files gracefully")
-    print("   • Accurate extraction with GPT-4o-mini")
-    print("   • MySQL storage with line items")
-    print("  Endpoints:")
-    print("    POST /extract              → Single file upload")
-    print("    POST /extract-folder       → Process today's files only")
-    print("  Server running at: http://127.0.0.1:1234")
+    print("   • Per-line currency")
+    print("   • SupplierGSTNumber & SupplierPANNumber")
+    print("   • GSTDetailsBreakup (stored as JSON)")
+    print(f"  Server running at: http://{host}:{port}")
+    print(f"  Poppler Path                 : {POPPLER_PATH if POPPLER_PATH else 'System PATH'}")
     print("="*80 + "\n")
 
-    uvicorn.run(app, host="0.0.0.0", port=2027)
+    uvicorn.run(app, host=host, port=port)
