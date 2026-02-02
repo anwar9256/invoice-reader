@@ -34,6 +34,14 @@ app = FastAPI(
     description="Strict invoice-only processing • Clear user-friendly error messages • Robust & Production Ready",
 )
 
+@app.get("/")
+def home():
+    return JSONResponse({
+        "status": "online",
+        "message": "Kognitycs Invoice Extractor is running.",
+        "docs_url": "/docs"
+    })
+
 client = openai.OpenAI()
 
 POPPLER_PATH = os.getenv("POPPLER_PATH") # Allow env override, otherwise None (uses system PATH)
