@@ -1,0 +1,216 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Draft Generator - Kognitycs</title>
+    <link href="https://cdnjs.cloudflare.com/ajax/libs/tailwindcss/2.2.19/tailwind.min.css" rel="stylesheet">
+    <style>
+        body { font-family: 'Inter', sans-serif; background-color: #f8f9fe; }
+        .btn-primary { background-color: #3b82f6; color: white; transition: all 0.2s; }
+        .btn-primary:hover { background-color: #2563eb; transform: translateY(-1px); }
+        .card { background: white; border-radius: 12px; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1); }
+        .spinner { border: 3px solid #f3f3f3; border-top: 3px solid #3b82f6; border-radius: 50%; width: 20px; height: 20px; animation: spin 1s linear infinite; }
+        @keyframes spin { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body class="p-6">
+
+    <!-- Header -->
+    <div class="flex justify-between items-center mb-8 px-4">
+        <div class="flex items-center space-x-3">
+            <h1 class="text-2xl font-bold text-gray-800">Draft Generator</h1>
+            <span class="text-xs font-semibold px-2 py-1 bg-blue-100 text-blue-800 rounded-full">v2.0 Beta</span>
+        </div>
+        <div class="flex space-x-4">
+            <button onclick="window.location.href='/health'" class="px-4 py-2 text-sm text-gray-600 bg-white border rounded-lg hover:bg-gray-50">API Health</button>
+            <button class="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-lg hover:bg-blue-700">Settings</button>
+        </div>
+    </div>
+
+    <!-- Main Content -->
+    <div class="max-w-6xl mx-auto grid grid-cols-1 md:grid-cols-3 gap-6">
+
+        <!-- Input Section -->
+        <div class="md:col-span-1 space-y-6">
+            
+            <!-- Excel Upload -->
+            <div class="card p-6">
+                <h3 class="font-semibold text-gray-700 mb-4">1. Data Source</h3>
+                <div class="relative border-2 border-dashed border-gray-300 rounded-lg p-6 text-center hover:bg-gray-50 transition cursor-pointer" id="excel-drop">
+                    <input type="file" id="excelFile" accept=".xlsx,.xls" class="absolute inset-0 w-full h-full opacity-0 cursor-pointer">
+                    <p class="text-sm text-gray-500">Drop Excel file here or click to upload</p>
+                    <p id="excel-name" class="text-xs text-blue-600 mt-2 font-medium hidden"></p>
+                </div>
+            </div>
+
+            <!-- Template Upload -->
+            <div class="card p-6">
+                <h3 class="font-semibold text-gray-700 mb-4">2. Word Template</h3>
+                <div class="relative border-2 border-dashed border-gray-300 rounded-lg p-6 text-center hover:bg-gray-50 transition cursor-pointer" id="template-drop">
+                    <input type="file" id="templateFile" accept=".docx" class="absolute inset-0 w-full h-full opacity-0 cursor-pointer">
+                    <p class="text-sm text-gray-500">Drop .docx template here</p>
+                    <p id="template-name" class="text-xs text-blue-600 mt-2 font-medium hidden"></p>
+                </div>
+            </div>
+
+            <!-- Parameters -->
+            <div class="card p-6">
+                <h3 class="font-semibold text-gray-700 mb-4">3. Configuration</h3>
+                <div class="space-y-4">
+                    <div>
+                        <label class="block text-sm text-gray-600">ID Column Name</label>
+                        <input type="text" id="idColumn" value="Identifier" class="w-full mt-1 p-2 border rounded-md focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                    </div>
+                    <div>
+                        <label class="block text-sm text-gray-600">Row Range (e.g. 1-10 or "all")</label>
+                        <input type="text" id="rowRange" placeholder="all" class="w-full mt-1 p-2 border rounded-md focus:ring-2 focus:ring-blue-500 focus:outline-none">
+                    </div>
+                </div>
+            </div>
+
+        </div>
+
+        <!-- Right Side: Prompts & Action -->
+        <div class="md:col-span-2 space-y-6">
+
+            <!-- Prompt Manager -->
+            <div class="card p-6 h-full flex flex-col">
+                <div class="flex justify-between items-center mb-4">
+                    <h3 class="font-semibold text-gray-700">Prompt Management</h3>
+                    <button onclick="addPrompt()" class="text-sm text-blue-600 hover:text-blue-800 font-medium">+ Add Prompt</button>
+                </div>
+                
+                <div id="prompt-container" class="space-y-3 flex-1 overflow-y-auto max-h-[400px]">
+                    <!-- Prompt Items will be added here -->
+                    <div class="flex items-start space-x-2 bg-gray-50 p-3 rounded-lg border">
+                        <span class="text-xs text-gray-400 mt-2">1</span>
+                        <textarea class="prompt-input w-full bg-transparent text-sm border-none focus:ring-0 p-1" rows="2" placeholder="Enter instructions for AI..."></textarea>
+                        <button onclick="this.parentElement.remove()" class="text-gray-400 hover:text-red-500 px-2">&times;</button>
+                    </div>
+                </div>
+
+                <div class="mt-6 pt-4 border-t">
+                    <button id="generateBtn" onclick="generate()" class="w-full btn-primary py-3 rounded-lg font-semibold flex justify-center items-center">
+                        <span id="btn-text">Start Generation Batch</span>
+                        <div id="spinner" class="spinner ml-2 hidden"></div>
+                    </button>
+                    <p id="status-msg" class="text-center text-sm text-gray-500 mt-2"></p>
+                </div>
+            </div>
+
+            <!-- Preview / Console -->
+            <div class="card p-6 bg-gray-900 text-green-400 font-mono text-sm max-h-[200px] overflow-y-auto" id="console">
+                <p>> System Ready.</p>
+                <p>> Waiting for inputs...</p>
+            </div>
+
+        </div>
+    </div>
+
+    <script>
+        // UI Helpers
+        const log = (msg) => {
+            const c = document.getElementById('console');
+            c.innerHTML += `<div>> ${msg}</div>`;
+            c.scrollTop = c.scrollHeight;
+        };
+
+        // File Upload Handlers
+        ['excel', 'template'].forEach(type => {
+            document.getElementById(`${type}File`).addEventListener('change', function(e) {
+                if (this.files[0]) {
+                    document.getElementById(`${type}-name`).textContent = this.files[0].name;
+                    document.getElementById(`${type}-name`).classList.remove('hidden');
+                    log(`${type} file loaded: ${this.files[0].name}`);
+                }
+            });
+        });
+
+        // Prompt Management
+        function addPrompt() {
+            const container = document.getElementById('prompt-container');
+            const count = container.children.length + 1;
+            const div = document.createElement('div');
+            div.className = 'flex items-start space-x-2 bg-gray-50 p-3 rounded-lg border';
+            div.innerHTML = `
+                <span class="text-xs text-gray-400 mt-2">${count}</span>
+                <textarea class="prompt-input w-full bg-transparent text-sm border-none focus:ring-0 p-1" rows="2" placeholder="Enter instructions for AI..."></textarea>
+                <button onclick="this.parentElement.remove()" class="text-gray-400 hover:text-red-500 px-2">&times;</button>
+            `;
+            container.appendChild(div);
+        }
+
+        // Main Generation Logic
+        async function generate() {
+            const excel = document.getElementById('excelFile').files[0];
+            const template = document.getElementById('templateFile').files[0];
+            const idCol = document.getElementById('idColumn').value;
+            const range = document.getElementById('rowRange').value;
+            
+            const promptInputs = document.querySelectorAll('.prompt-input');
+            const prompts = Array.from(promptInputs).map(p => p.value).filter(v => v.trim() !== "");
+
+            if (!excel || !template) {
+                alert("Please upload both Excel and Template files.");
+                return;
+            }
+
+            // UI Loading State
+            const btn = document.getElementById('generateBtn');
+            const spinner = document.getElementById('spinner');
+            const btnText = document.getElementById('btn-text');
+            
+            btn.disabled = true;
+            btn.classList.add('opacity-75', 'cursor-not-allowed');
+            spinner.classList.remove('hidden');
+            btnText.textContent = "Processing Batch...";
+            
+            log("Starting batch generation...");
+            log(`Prompts: ${prompts.length} detected`);
+
+            const formData = new FormData();
+            formData.append('excel', excel);
+            formData.append('template', template);
+            formData.append('id_column', idCol);
+            
+            if (range) formData.append('row_range', range);
+            prompts.forEach(p => formData.append('prompts', p));
+
+            try {
+                const response = await fetch('/generate-documents', {
+                    method: 'POST',
+                    body: formData
+                });
+
+                if (!response.ok) {
+                    const err = await response.json();
+                    throw new Error(err.detail || "Server Error");
+                }
+
+                // Handle Blob Download
+                log("Generation complete. Downloading ZIP...");
+                const blob = await response.blob();
+                const url = window.URL.createObjectURL(blob);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = "generated_documents.zip";
+                document.body.appendChild(a);
+                a.click();
+                document.body.removeChild(a);
+                log("Download successful.");
+
+            } catch (error) {
+                log(`ERROR: ${error.message}`);
+                alert(`Generation Failed: ${error.message}`);
+            } finally {
+                // Reset UI
+                btn.disabled = false;
+                btn.classList.remove('opacity-75', 'cursor-not-allowed');
+                spinner.classList.add('hidden');
+                btnText.textContent = "Start Generation Batch";
+            }
+        }
+    </script>
+</body>
+</html>
